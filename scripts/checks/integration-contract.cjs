@@ -20,6 +20,46 @@ function load(name){if(cache[name])return cache[name];const out={};cache[name]=o
  response=url=>url.includes('/confirm/')?paidOrder:[];await assert.rejects(()=>payments.confirmVisitPayment(17,'payment-123',9));
  response={message:'Login required'};status=401;await assert.rejects(()=>client.apiRequest('/api/v1/visit/my-visits'),e=>e.status===401);assert.equal(client.hasAuthentication(),false);
  status=200;response={id:3,name:'QA',email:'qa@example.test'};await client.authenticate('qa@example.test','again');client.clearAuthentication();await client.apiRequest('/api/v1/account/me');assert.equal(requests.at(-1).options.headers.Authorization,undefined);
+ const nativeSetTimeout=global.setTimeout;
+ const backoff=[];
+ global.setTimeout=(callback,delay,...args)=>{
+  if(delay>=1000&&delay<=8000){backoff.push(delay);return nativeSetTimeout(callback,0,...args);}
+  return nativeSetTimeout(callback,delay,...args);
+ };
+ try{
+  const catalog=[{id:1,name:'Ride'}];
+  const transient=[502,503,504,new TypeError('Network disconnected'),200];
+  let attempts=0;
+  global.fetch=async()=>{
+   const result=transient[attempts++];
+   if(result instanceof Error)throw result;
+   return Response.json(catalog,{status:result});
+  };
+  assert.deepEqual(await client.apiRequest('/api/v1/ride/get'),catalog);
+  assert.equal(attempts,5);
+  assert.deepEqual(backoff.splice(0),[1000,2000,4000,8000]);
+
+  attempts=0;
+  global.fetch=async()=>{attempts++;return Response.json({}, {status:503});};
+  await assert.rejects(client.apiRequest('/api/v1/ride/catalog'),e=>e.status===503);
+  assert.equal(attempts,6);
+  assert.deepEqual(backoff.splice(0),[1000,2000,4000,8000,8000]);
+
+  attempts=0;
+  global.fetch=async()=>{attempts++;return Response.json({}, {status:401});};
+  await assert.rejects(client.apiRequest('/api/v1/account/me'),e=>e.status===401);
+  assert.equal(attempts,1);
+
+  const writes=[];
+  global.fetch=async(url,options)=>{
+   if(String(url).endsWith('/auth/csrf'))return Response.json({token:'test-csrf-token'});
+   writes.push(options.method);
+   return Response.json({}, {status:502});
+  };
+  await assert.rejects(payments.paymentApi.create(9),e=>e.status===502);
+  assert.deepEqual(writes,['POST']);
+  assert.deepEqual(backoff,[]);
+ }finally{global.setTimeout=nativeSetTimeout;}
  // Gateway never accepts a target from the browser, leaks an Authorization header in its response, or forwards cross-origin writes.
  const gateway=load('app/api/backend/[...path]/route');delete process.env.SIKKA_BACKEND_URL;
  assert.equal((await gateway.GET(new Request('https://sikka.example/api/backend/api/v1/account/me'),{params:Promise.resolve({path:['api','v1','account','me']})})).status,503);
